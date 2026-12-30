@@ -1,3 +1,4 @@
 *.h5
 uploads/
 .ipynb_checkpoints/
+data/
