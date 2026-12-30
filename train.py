@@ -38,12 +38,12 @@ from sklearn.metrics import ConfusionMatrixDisplay, classification_report, confu
 from sklearn.model_selection import train_test_split
 from sklearn.utils.class_weight import compute_class_weight
 from tensorflow.keras import layers
-from tensorflow.keras.applications.mobilenet_v2 import preprocess_input
 
 # These must match Applet.ipynb: the app maps output index -> name by position.
 CLASSES = ["Acne", "Melanoma", "Psoriasis", "Rosacea", "Vitiligo"]
 IMG_SIZE = (224, 224)
 EXTENSIONS = {".jpg", ".jpeg", ".png"}
+FINE_TUNE_FROM = "block6a"  # first EfficientNetV2-S block to fine-tune; earlier ones stay frozen
 MIN_IMAGES_PER_CLASS = 10
 NEAR_DUPLICATE_BITS = 10  # of 256; fingerprints this close are resized/recompressed copies
 
@@ -53,14 +53,13 @@ def parse_args():
     p.add_argument("--data", type=Path, default=Path("data"), help="folder with one subfolder per class")
     p.add_argument("--output", type=Path, default=Path("Skin_Diseases.h5"))
     p.add_argument("--reports", type=Path, default=Path("reports"))
-    p.add_argument("--epochs", type=int, default=20, help="max epochs for the new output layer")
-    p.add_argument("--fine-tune-epochs", type=int, default=15, help="max fine-tuning epochs (0 to skip)")
-    p.add_argument("--fine-tune-layers", type=int, default=30, help="how many top MobileNetV2 layers to unfreeze")
+    p.add_argument("--epochs", type=int, default=4, help="max epochs for the new output layer")
+    p.add_argument("--fine-tune-epochs", type=int, default=12, help="max fine-tuning epochs (0 to skip)")
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
-    if args.epochs < 1 or args.fine_tune_epochs < 0 or args.fine_tune_layers < 1 or args.batch_size < 1:
-        p.error("epochs, fine-tune-layers and batch-size must be >= 1; fine-tune-epochs must be >= 0")
+    if args.epochs < 1 or args.fine_tune_epochs < 0 or args.batch_size < 1:
+        p.error("epochs and batch-size must be >= 1; fine-tune-epochs must be >= 0")
     return args
 
 
@@ -168,30 +167,34 @@ def make_dataset(paths, labels, batch_size, seed, training=False):
         augment = tf.keras.Sequential([
             layers.RandomFlip("horizontal_and_vertical", seed=seed),
             layers.RandomRotation(0.1, seed=seed),
-            layers.RandomZoom(0.15, seed=seed),
-            layers.RandomBrightness(0.1, value_range=(0, 255), seed=seed),
+            layers.RandomZoom(0.2, seed=seed),
+            layers.RandomBrightness(0.15, value_range=(0, 255), seed=seed),
         ])
         ds = ds.map(lambda x, y: (augment(x, training=True), y), num_parallel_calls=tf.data.AUTOTUNE)
 
-    # The app calls preprocess_input itself, so it stays outside the saved model.
-    return ds.map(lambda x, y: (preprocess_input(x), y)).prefetch(tf.data.AUTOTUNE)
+    # Pixels stay in 0-255: EfficientNetV2 rescales them inside the model.
+    return ds.prefetch(tf.data.AUTOTUNE)
 
 
 def build_model():
-    base = tf.keras.applications.MobileNetV2(input_shape=(*IMG_SIZE, 3), include_top=False, weights="imagenet")
+    base = tf.keras.applications.EfficientNetV2S(
+        input_shape=(*IMG_SIZE, 3), include_top=False, weights="imagenet"
+    )
     base.trainable = False
     inputs = tf.keras.Input(shape=(*IMG_SIZE, 3))
     x = base(inputs, training=False)  # keep BatchNorm statistics fixed, also when fine-tuning
     x = layers.GlobalAveragePooling2D()(x)
-    x = layers.Dropout(0.3)(x)
+    x = layers.Dropout(0.4)(x)
     outputs = layers.Dense(len(CLASSES), activation="softmax")(x)
     return tf.keras.Model(inputs, outputs), base
 
 
 def fit(model, train_ds, val_ds, epochs, learning_rate, class_weight):
+    steps = epochs * int(train_ds.cardinality())
+    schedule = tf.keras.optimizers.schedules.CosineDecay(learning_rate, steps)
     model.compile(
-        optimizer=tf.keras.optimizers.Adam(learning_rate),
-        loss="categorical_crossentropy",
+        optimizer=tf.keras.optimizers.Adam(schedule),
+        loss=tf.keras.losses.CategoricalCrossentropy(label_smoothing=0.1),
         metrics=["accuracy"],
     )
     early_stop = tf.keras.callbacks.EarlyStopping(monitor="val_loss", patience=5, restore_best_weights=True)
@@ -258,15 +261,14 @@ def main():
     head_loss = fit(model, train_ds, val_ds, args.epochs, 1e-3, class_weight)
 
     if args.fine_tune_epochs:
-        print(f"\nStage 2: fine-tuning the top {args.fine_tune_layers} MobileNetV2 layers")
+        print(f"\nStage 2: fine-tuning EfficientNetV2-S from {FINE_TUNE_FROM} upwards")
         head_weights = [(v, v.numpy()) for v in model.variables]
         base.trainable = True
-        for layer in base.layers[:-args.fine_tune_layers]:
-            layer.trainable = False
+        reached = False
         for layer in base.layers:
-            if isinstance(layer, layers.BatchNormalization):
-                layer.trainable = False
-        tuned_loss = fit(model, train_ds, val_ds, args.fine_tune_epochs, 1e-5, class_weight)
+            reached = reached or layer.name.startswith(FINE_TUNE_FROM)
+            layer.trainable = reached and not isinstance(layer, layers.BatchNormalization)
+        tuned_loss = fit(model, train_ds, val_ds, args.fine_tune_epochs, 1e-4, class_weight)
         print(f"Validation loss: {head_loss:.4f} before fine-tuning, {tuned_loss:.4f} after")
         if tuned_loss > head_loss:
             print("Fine-tuning did not help; keeping the stage 1 weights")
